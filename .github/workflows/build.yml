@@ -1,43 +1,57 @@
-name: Build APK (extrai o ZIP e compila)
+name: Build APK
 
-# Coloque este arquivo em .github/workflows/build.yml e suba o QWAVE-project_5.zip
-# na raiz do repositório (branch main). O workflow extrai o zip e gera o APK.
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Versão do NAM Core testada com este projeto (evita que mudanças no master quebrem o build).
+  # Para atualizar: troque pelo hash de um commit novo em github.com/sdatkinson/NeuralAmpModelerCore
+  NAM_CORE_COMMIT: 91d7a1391d01f7081c055560393658828ba825ce
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extrair o ZIP do projeto
+      - name: Extrair o projeto (zip do repositório)
         run: |
-          ZIP=$(ls -1 *.zip 2>/dev/null | head -n1)
-          if [ -z "$ZIP" ]; then echo "::error::Nenhum .zip na raiz do repositório"; exit 1; fi
-          echo "Extraindo $ZIP"
-          mkdir -p work
-          unzip -q -o "$ZIP" -d work
-          # acha a pasta que contém o settings.gradle (funciona com ou sem pasta raiz dentro do zip)
-          SETTINGS=$(find work -maxdepth 3 -name settings.gradle | head -n1)
-          if [ -z "$SETTINGS" ]; then echo "::error::settings.gradle não encontrado no zip"; exit 1; fi
-          echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+          # Usa o .zip mais recente (ordem de versão) do repositório; se não houver zip, usa o próprio repositório.
+          ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' -not -path './proj/*' | sort -V | tail -1)
+          if [ -n "$ZIP" ]; then
+            echo "Extraindo: $ZIP"
+            rm -rf proj && mkdir proj
+            unzip -q -o "$ZIP" -d proj
+            ROOT=$(find proj -maxdepth 3 -name settings.gradle -not -path '*/node_modules/*' | head -1 | xargs -r dirname)
+          else
+            echo "Nenhum zip encontrado: usando o repositório direto"
+            ROOT=$(find . -maxdepth 1 -name settings.gradle | head -1 | xargs -r dirname)
+          fi
+          [ -n "$ROOT" ] || { echo "settings.gradle não encontrado"; exit 1; }
+          ROOT=$(cd "$ROOT" && pwd)
+          echo "PROJ=$ROOT" >> "$GITHUB_ENV"
+          echo "Projeto em: $ROOT"
+          ls "$ROOT"
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # O runner ubuntu-latest já traz o Android SDK (ANDROID_HOME). Não usamos mais a action
-      # android-actions/setup-android: ela quebrava no sdkmanager ("Computing updates..." + stack do Node).
-      - name: Instalar NDK e CMake
+      - name: Instalar NDK e CMake (SDK já vem no runner)
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKM" ] || SDKM=$(command -v sdkmanager)
-          echo "sdkmanager: $SDKM"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
 
@@ -45,20 +59,43 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Baixar Neural Amp Modeler Core
+      - name: Baixar Neural Amp Modeler Core (versão fixa)
         run: |
-          git clone --depth 1 --recurse-submodules --shallow-submodules \
-            https://github.com/sdatkinson/NeuralAmpModelerCore.git \
-            "$PROJECT_DIR/app/src/main/cpp/NeuralAmpModelerCore"
+          cd "$PROJ"
+          D=app/src/main/cpp/NeuralAmpModelerCore
+          rm -rf "$D"
+          git init -q "$D"
+          git -C "$D" remote add origin https://github.com/sdatkinson/NeuralAmpModelerCore.git
+          git -C "$D" fetch -q --depth 1 origin "$NAM_CORE_COMMIT"
+          git -C "$D" checkout -q FETCH_HEAD
+          git -C "$D" submodule update --init --recursive --depth 1
+          test -f "$D/NAM/dsp.h"
+          test -f "$D/Dependencies/eigen/Eigen/Dense"
 
       - name: Compilar APK
-        working-directory: ${{ env.PROJECT_DIR }}
         env:
           # opcional: Settings > Secrets and variables > Actions > Variables > T3K_CLIENT_ID
           T3K_CLIENT_ID: ${{ vars.T3K_CLIENT_ID }}
-        run: gradle assembleRelease --stacktrace
+        run: |
+          set -o pipefail
+          cd "$PROJ"
+          gradle assembleRelease --stacktrace --console=plain 2>&1 | tee build.log
+
+      - name: Mostrar erros do compilador (só se falhar)
+        if: failure()
+        run: |
+          echo "===== Erros de compilação C++ ====="
+          grep -n -E "error:|undefined reference|fatal error|FAILED:" "$PROJ/build.log" | head -50 || true
 
       - uses: actions/upload-artifact@v4
         with:
           name: QWAVE-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
+          path: ${{ env.PROJ }}/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Guardar log em caso de falha
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ env.PROJ }}/build.log
