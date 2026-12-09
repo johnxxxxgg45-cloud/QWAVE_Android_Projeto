@@ -163,6 +163,28 @@ jobs:
           test -s target/aarch64-linux-android/release/libqwave_nam_bridge.a
           test -s target/armv7-linux-androideabi/release/libqwave_nam_bridge.a
 
+      - name: Install nlohmann/json header
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          INCLUDE_DIR="$RUNNER_TEMP/qwave-cpp-includes"
+          mkdir -p "$INCLUDE_DIR/nlohmann"
+
+          curl -fsSL \
+            https://raw.githubusercontent.com/nlohmann/json/v3.11.3/single_include/nlohmann/json.hpp \
+            -o "$INCLUDE_DIR/nlohmann/json.hpp"
+
+          test -s "$INCLUDE_DIR/nlohmann/json.hpp"
+
+          if [[ -n "${CPATH:-}" ]]; then
+            echo "CPATH=$INCLUDE_DIR:$CPATH" >> "$GITHUB_ENV"
+          else
+            echo "CPATH=$INCLUDE_DIR" >> "$GITHUB_ENV"
+          fi
+
+          echo "nlohmann/json.hpp installed successfully."
+
       - name: Build Android APK
         working-directory: ${{ steps.project.outputs.root }}
         shell: bash
