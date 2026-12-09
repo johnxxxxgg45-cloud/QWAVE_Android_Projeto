@@ -1,0 +1,124 @@
+name: QWAVE - Build APK from uploaded ZIP
+
+on:
+  push:
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/build-from-zip.yml'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Caminho do ZIP do projeto na raiz do repositório (opcional)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_PLATFORM: '34'
+  ANDROID_NDK_VERSION: '26.1.10909125'
+  CMAKE_VERSION: '3.22.1'
+
+jobs:
+  build:
+    name: Extrair ZIP, compilar NAM-RS e gerar APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout do repositório (onde está o ZIP enviado)
+        uses: actions/checkout@v4
+
+      - name: Localizar e extrair ZIP do projeto
+        id: extract
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/qwave-src"
+          if [[ -n "${{ inputs.zip_path || '' }}" ]]; then
+            ZIP_PATH="${{ inputs.zip_path }}"
+            [[ -f "$ZIP_PATH" ]] || { echo "ZIP não encontrado: $ZIP_PATH"; exit 2; }
+          else
+            mapfile -t ZIPS < <(find . -type f -iname '*.zip' -not -path './.git/*' | sort)
+            if [[ ${#ZIPS[@]} -eq 0 ]]; then
+              echo 'Nenhum arquivo .zip encontrado no repositório.'
+              echo 'Envie o ZIP do projeto para a raiz do repositório e tente novamente.'
+              exit 2
+            fi
+            if [[ ${#ZIPS[@]} -gt 1 ]]; then
+              echo 'Mais de um ZIP encontrado. Mantenha apenas o ZIP do projeto ou use workflow_dispatch com zip_path.'
+              printf ' - %s\n' "${ZIPS[@]}"
+              exit 2
+            fi
+            ZIP_PATH="${ZIPS[0]}"
+          fi
+          echo "Usando arquivo: $ZIP_PATH"
+          unzip -q "$ZIP_PATH" -d "$RUNNER_TEMP/qwave-src"
+          # Descobre a raiz real do projeto mesmo se o ZIP tiver uma pasta externa.
+          mapfile -t WRAPPERS < <(find "$RUNNER_TEMP/qwave-src" -type f -name gradlew -not -path '*/.git/*' | sort)
+          if [[ ${#WRAPPERS[@]} -ne 1 ]]; then
+            echo "Esperava encontrar exatamente um gradlew; encontrei ${#WRAPPERS[@]}"
+            find "$RUNNER_TEMP/qwave-src" -maxdepth 5 -type f | sort | head -200
+            exit 3
+          fi
+          PROJECT_DIR="$(dirname "${WRAPPERS[0]}")"
+          [[ -f "$PROJECT_DIR/settings.gradle" || -f "$PROJECT_DIR/settings.gradle.kts" ]] || { echo 'settings.gradle não encontrado junto ao gradlew'; exit 3; }
+          [[ -f "$PROJECT_DIR/app/src/main/rust/Cargo.toml" ]] || { echo 'Cargo.toml do NAM-RS não encontrado em app/src/main/rust'; exit 3; }
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Projeto extraído em: $PROJECT_DIR"
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar Android SDK, NDK e CMake
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sdkmanager --install "platform-tools" "platforms;android-${ANDROID_PLATFORM}" "ndk;${ANDROID_NDK_VERSION}" "cmake;${CMAKE_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Configurar Rust com alvos Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Instalar cargo-ndk
+        shell: bash
+        run: cargo install cargo-ndk --locked
+
+      - name: Compilar biblioteca NAM-RS para ARM64 e ARMv7
+        working-directory: ${{ steps.extract.outputs.project_dir }}/app/src/main/rust
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cargo ndk --target aarch64-linux-android --android-platform 21 -- build --release
+          cargo ndk --target armv7-linux-androideabi --android-platform 21 -- build --release
+          test -s target/aarch64-linux-android/release/libqwave_nam_bridge.a
+          test -s target/armv7-linux-androideabi/release/libqwave_nam_bridge.a
+
+      - name: Compilar APK Debug
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        shell: bash
+        env:
+          T3K_CLIENT_ID: ${{ vars.T3K_CLIENT_ID }}
+        run: |
+          set -Eeuo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace clean assembleDebug
+          test -s app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publicar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: QWAVE-debug-apk
+          path: ${{ steps.extract.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
