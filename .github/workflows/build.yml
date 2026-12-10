@@ -43,6 +43,13 @@ jobs:
           echo "Projeto em: $ROOT"
           ls "$ROOT"
 
+      - name: Normalizar datas dos arquivos
+        run: |
+          # O zip pode trazer arquivos com data no FUTURO (relógio de quem gerou). Isso faz o ninja/CMake entrar em loop
+          # ("build.ninja still dirty after 100 tries"). Marca tudo com a hora atual do runner.
+          find "$PROJ" -exec touch {} +
+          rm -rf "$PROJ/app/.cxx" "$PROJ/app/build"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
