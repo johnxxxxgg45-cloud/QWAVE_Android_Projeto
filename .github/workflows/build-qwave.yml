@@ -1,0 +1,70 @@
+name: Compilar QWAVE Windows
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'QWAVE*.zip'
+      - '.github/workflows/build-qwave.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extrair projeto
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $z = Get-ChildItem -File -Filter 'QWAVE*.zip' | Sort-Object Name -Descending | Select-Object -First 1
+          if (!$z) { throw 'ZIP ausente' }
+          Expand-Archive -LiteralPath $z.FullName -DestinationPath projeto -Force
+          $p = @(Get-ChildItem projeto -Recurse -Filter CMakeLists.txt | Where-Object { Test-Path (Join-Path $_.DirectoryName 'Source/Plugin.cpp') })
+          if ($p.Count -ne 1) { throw 'Projeto QWAVE ausente ou ambiguo' }
+          "PROJECT_DIR=$($p[0].DirectoryName)" >> $env:GITHUB_ENV
+      - name: Dependencias
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = Join-Path $env:GITHUB_WORKSPACE 'webview-sdk'
+          nuget install Microsoft.Web.WebView2 -OutputDirectory $sdk -Version 1.0.2903.40 -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'Falha WebView2' }
+          git clone --depth 1 https://github.com/steinbergmedia/asiosdk.git asio-sdk
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ASIO SDK' }
+          if (!(Test-Path 'asio-sdk/common/asio.h')) { throw 'ASIO SDK incompleto' }
+          "WEBVIEW_SDK=$sdk" >> $env:GITHUB_ENV
+      - name: Configurar
+        run: |
+          cmake -S "$env:PROJECT_DIR" -B build -G 'Visual Studio 17 2022' -A x64 "-DJUCE_WEBVIEW2_PACKAGE_LOCATION=$env:WEBVIEW_SDK" "-DQWAVE_ASIO_SDK=$env:GITHUB_WORKSPACE/asio-sdk"
+          if ($LASTEXITCODE -ne 0) { throw 'Falha CMake' }
+      - name: Compilar
+        run: |
+          cmake --build build --config Release --parallel 2 --target QWave_VST3 QWave_Standalone
+          if ($LASTEXITCODE -ne 0) { throw 'Falha compilacao' }
+      - name: Empacotar
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'build/QWave_artefacts/Release'
+          $v = @(Get-ChildItem "$base/VST3" -Filter '*.vst3')
+          $e = @(Get-ChildItem "$base/Standalone" -Filter '*.exe')
+          if (!$v.Count -or !$e.Count) { throw 'Binarios ausentes' }
+          New-Item -ItemType Directory -Path entrega -Force | Out-Null
+          Copy-Item "$base/VST3" entrega -Recurse -Force
+          Copy-Item "$base/Standalone" entrega -Recurse -Force
+      - uses: actions/upload-artifact@v7
+        with:
+          name: QWAVE-Studio-Windows-x64
+          path: entrega/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Logs CMake
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: QWAVE-diagnostico
+          path: |
+            build/CMakeFiles/CMakeConfigureLog.yaml
+            build/CMakeCache.txt
+          if-no-files-found: ignore
