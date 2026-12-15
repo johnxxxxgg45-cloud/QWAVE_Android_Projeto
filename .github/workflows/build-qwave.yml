@@ -1,139 +1,72 @@
 name: Compilar QWAVE Windows
-
 on:
   workflow_dispatch:
   push:
     paths:
       - 'QWAVE*.zip'
       - '.github/workflows/build-qwave.yml'
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 90
-
+    timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
-
     steps:
-      - name: Baixar repositorio
-        uses: actions/checkout@v4
-
-      - name: Extrair projeto ZIP
+      - uses: actions/checkout@v4
+      - name: Extrair projeto
         run: |
           $ErrorActionPreference = 'Stop'
-
-          $z = Get-ChildItem -File -Filter 'QWAVE*.zip' |
-            Sort-Object Name -Descending |
-            Select-Object -First 1
-
-          if (!$z) {
-            throw 'ZIP do QWAVE nao encontrado'
-          }
-
-          Expand-Archive -LiteralPath $z.FullName `
-            -DestinationPath projeto -Force
-
-          $p = @(Get-ChildItem projeto -Recurse `
-            -Filter CMakeLists.txt |
-            Where-Object {
-              Test-Path (Join-Path $_.DirectoryName 'Source/Plugin.cpp')
-            })
-
-          if ($p.Count -ne 1) {
-            throw 'Projeto QWAVE ausente ou ambiguo'
-          }
-
+          $z = Get-ChildItem -File -Filter 'QWAVE*.zip' | Sort-Object Name -Descending | Select-Object -First 1
+          if (!$z) { throw 'ZIP ausente' }
+          Expand-Archive -LiteralPath $z.FullName -DestinationPath projeto -Force
+          $p = @(Get-ChildItem projeto -Recurse -Filter CMakeLists.txt | Where-Object { Test-Path (Join-Path $_.DirectoryName 'Source/Plugin.cpp') })
+          if ($p.Count -ne 1) { throw 'Projeto QWAVE ausente ou ambiguo' }
           "PROJECT_DIR=$($p[0].DirectoryName)" >> $env:GITHUB_ENV
-
-      - name: Instalar WebView2 SDK
+      - name: Dependencias
         run: |
           $ErrorActionPreference = 'Stop'
-
           $sdk = Join-Path $env:GITHUB_WORKSPACE 'webview-sdk'
-
-          nuget install Microsoft.Web.WebView2 `
-            -OutputDirectory $sdk `
-            -Version 1.0.2903.40 `
-            -NonInteractive
-
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Falha WebView2'
-          }
-
-          "WEBVIEW_SDK=$sdk" >> $env:GITHUB_ENV
-
-      - name: Baixar ASIO SDK
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:GIT_TERMINAL_PROMPT = '0'
-
+          nuget install Microsoft.Web.WebView2 -OutputDirectory $sdk -Version 1.0.2903.40 -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'Falha WebView2' }
           git clone --depth 1 https://github.com/audiosdk/asio.git asio-sdk
-
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Falha ao baixar ASIO SDK'
-          }
-
-          if (!(Test-Path 'asio-sdk/common/asio.h')) {
-            throw 'ASIO SDK incompleto'
-          }
-
-      - name: Configurar CMake
-        run: |
-          cmake -S "$env:PROJECT_DIR" `
-            -B build `
-            -G "Visual Studio 17 2022" `
-            -A x64 `
-            "-DJUCE_WEBVIEW2_PACKAGE_LOCATION=$env:WEBVIEW_SDK" `
-            "-DQWAVE_ASIO_SDK=$env:GITHUB_WORKSPACE/asio-sdk"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Falha na configuracao CMake'
-          }
-
-      - name: Compilar VST3 e Standalone
-        run: |
-          cmake --build build `
-            --config Release `
-            --parallel 2 `
-            --target QWave_VST3 QWave_Standalone
-
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Falha na compilacao'
-          }
-
-      - name: Organizar arquivos finais
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ASIO SDK' }
+          if (!(Test-Path 'asio-sdk/common/asio.h')) { throw 'ASIO SDK incompleto' }
+          "WEBVIEW_SDK=$sdk" >> $env:GITHUB_ENV
+      - name: TLS e certificados
         run: |
           $ErrorActionPreference = 'Stop'
-
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install 'curl[openssl]:x64-windows-static'
+          if ($LASTEXITCODE -ne 0) { throw 'Falha libcurl/OpenSSL' }
+          Invoke-WebRequest -Uri 'https://curl.se/ca/cacert.pem' -OutFile "$env:PROJECT_DIR/cacert.pem"
+          if (!(Select-String -Path "$env:PROJECT_DIR/cacert.pem" -Pattern 'BEGIN CERTIFICATE' -Quiet)) { throw 'CA bundle invalido' }
+      - name: Configurar
+        run: |
+          cmake -S "$env:PROJECT_DIR" -B build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=x64-windows-static" "-DJUCE_WEBVIEW2_PACKAGE_LOCATION=$env:WEBVIEW_SDK" "-DQWAVE_ASIO_SDK=$env:GITHUB_WORKSPACE/asio-sdk"
+          if ($LASTEXITCODE -ne 0) { throw 'Falha CMake' }
+      - name: Compilar
+        run: |
+          cmake --build build --config Release --parallel 2 --target QWave_VST3 QWave_Standalone
+          if ($LASTEXITCODE -ne 0) { throw 'Falha compilacao' }
+      - name: Empacotar
+        run: |
+          $ErrorActionPreference = 'Stop'
           $base = 'build/QWave_artefacts/Release'
-
           $v = @(Get-ChildItem "$base/VST3" -Filter '*.vst3')
           $e = @(Get-ChildItem "$base/Standalone" -Filter '*.exe')
-
-          if (!$v.Count -or !$e.Count) {
-            throw 'VST3 ou Standalone nao encontrado'
-          }
-
-          New-Item -ItemType Directory `
-            -Path entrega -Force | Out-Null
-
+          if (!$v.Count -or !$e.Count) { throw 'Binarios ausentes' }
+          New-Item -ItemType Directory -Path entrega -Force | Out-Null
           Copy-Item "$base/VST3" entrega -Recurse -Force
           Copy-Item "$base/Standalone" entrega -Recurse -Force
-
-      - name: Disponibilizar ZIP final
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: QWAVE-Studio-Windows-x64
+          name: QWAVE-Studio-Windows7-x64
           path: entrega/
           if-no-files-found: error
           retention-days: 30
-
-      - name: Salvar diagnostico de erros
+      - name: Logs CMake
         if: failure()
         uses: actions/upload-artifact@v4
         with:
